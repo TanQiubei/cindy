@@ -1,3 +1,4 @@
+import { getMobileAuthOwner, isMobileAuthOwnerCurrent } from '@/auth/authOwnerGeneration';
 import { withTransientRemoteRetry } from '@/device-link/remoteRetry';
 import { i18n } from '@/i18n';
 import type {
@@ -80,8 +81,15 @@ export async function fetchRemoteAbsFileToUrl(
     if (abort?.signal.aborted) throw new Error(i18n.t('files.export.leftPage'));
   };
   const timer = abort ? setInterval(check, 100) : null;
+  const owner = getMobileAuthOwner();
+  let exporting = false;
+  let unclaimedKey: string | undefined;
   try {
     const fetchOpts = {
+      ...(deps.stream === false && !eff ? {
+        onFileExportStart: () => { exporting = true; },
+        onOssKey: (value: string) => { if (exporting) unclaimedKey = value; },
+      } : {}),
       beforeFetch: () => deps.openLink(deps.deviceId),
       ...(deps.deleteOssObject ? { discardBackgroundOssKey: deps.deleteOssObject } : {}),
       ...(deps.stream === false ? { stream: false } : {}),
@@ -92,17 +100,25 @@ export async function fetchRemoteAbsFileToUrl(
       return resolveMobileRemoteMedia(
         { kind: 'image', url: remoteFileMediaUrl(absPath, undefined, ssh) },
         { fetchRemoteMedia: deps.maker.fetchRemoteMedia, presignGet: deps.presignGet },
-        Object.keys(fetchOpts).length ? fetchOpts : undefined,
-      );
+        fetchOpts,
+      ).catch((error: unknown) => {
+        if (!exporting) throw error;
+        return { error };
+      });
     });
+    if ('error' in resolved) throw resolved.error;
+    if (exporting && !isMobileAuthOwnerCurrent(owner)) throw new Error('FILE_PEER_CANCELLED');
     if (resolved.ossKey && resolved.url.startsWith('file://')) {
+      unclaimedKey = undefined;
       deps.deleteOssObject?.(resolved.ossKey);
     }
-    if (deps.stream !== false) rememberFetch(key, resolved, Date.now());
     assertActive();
+    unclaimedKey = undefined;
+    if (deps.stream !== false) rememberFetch(key, resolved, Date.now());
     return resolved.url;
   } finally {
     if (timer) clearInterval(timer);
+    if (unclaimedKey && isMobileAuthOwnerCurrent(owner)) deps.deleteOssObject?.(unclaimedKey);
   }
 }
 
